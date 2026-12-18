@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  
+
   latest-release:
     name: Get latest WTube release
     runs-on: ubuntu-latest
@@ -25,6 +25,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+
           TAG=$(gh api \
             repos/WahhaWood/wtube/releases/latest \
             --jq '.tag_name')
@@ -36,8 +38,6 @@ jobs:
 
           echo "Latest release: $TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-
 
 
   build:
@@ -56,21 +56,34 @@ jobs:
 
     env:
       GRADLE_TASK: :app:assembleRelease
-      APK_SEARCH_DIR: app/build/outputs/apk/release
+      APK_SEARCH_DIR: app/build/outputs/apk
 
     steps:
-      - name: Checkout latest release
+
+      - name: Checkout latest WTube release
         uses: actions/checkout@v4
         with:
           repository: WahhaWood/wtube
           ref: ${{ needs.latest-release.outputs.tag }}
           fetch-depth: 1
 
-      - name: Set up JDK
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build dependencies
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+
+          sdkmanager --install \
+            "platforms;android-37" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -78,43 +91,114 @@ jobs:
       - name: Grant Gradle permissions
         run: chmod +x ./gradlew
 
+      # Patch the upstream Gradle file without changing the repository.
+      - name: Patch release ABI configuration
+        env:
+          TARGET_ABI: ${{ matrix.abi }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("app/build.gradle.kts")
+          content = path.read_text()
+
+          abi = os.environ["TARGET_ABI"]
+
+          pattern = (
+              r'(?m)^([ \t]*)ndk[ \t]*\{'
+              r'[ \t]*abiFilters[ \t]*\+=[ \t]*"arm64-v8a"'
+              r'[ \t]*\}[ \t]*$'
+          )
+
+          replacement = (
+              lambda match:
+              f'{match.group(1)}ndk {{ '
+              f'abiFilters.clear(); abiFilters += "{abi}" '
+              f'}}'
+          )
+
+          patched, count = re.subn(
+              pattern,
+              replacement,
+              content
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  f"Expected exactly one release ABI filter, "
+                  f"found {count}. Upstream Gradle configuration changed."
+              )
+
+          path.write_text(patched)
+
+          print(f"Successfully patched release ABI: {abi}")
+          PY
+
+          echo "Patched Gradle configuration:"
+          grep -n -A 9 'release {' app/build.gradle.kts
+
       - name: Build ${{ matrix.abi }} APK
         run: |
-          ./gradlew clean --no-daemon
+          set -euo pipefail
 
-          ./gradlew "$GRADLE_TASK" \
-            "-Pandroid.injected.build.abi=${{ matrix.abi }}" \
-            --no-daemon
+          ./gradlew clean "$GRADLE_TASK" \
+            --no-daemon \
+            --stacktrace
 
-      - name: Find and rename APK
+      # Find APK and ensure it contains only the requested architecture.
+      - name: Verify and rename APK
         shell: bash
+        env:
+          TARGET_ABI: ${{ matrix.abi }}
+          RELEASE_TAG: ${{ needs.latest-release.outputs.tag }}
+          APK_DIR: ${{ env.APK_SEARCH_DIR }}
+          APK_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
 
           mkdir -p dist
 
           mapfile -t APKS < <(
-            find "$APK_SEARCH_DIR" \
-              -maxdepth 1 \
+            find "$APK_DIR" \
               -type f \
               -name '*.apk'
           )
 
           if [ "${#APKS[@]}" -ne 1 ]; then
-            echo "Expected exactly one APK, found ${#APKS[@]}"
-            ls -la "$APK_SEARCH_DIR" || true
+            echo "::error::Expected exactly one APK, found ${#APKS[@]}"
+            find "$APK_DIR" -type f || true
             exit 1
           fi
 
-          cp "${APKS[0]}" \
-            "dist/${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}.apk"
+          APK="${APKS[0]}"
+
+          echo "Checking APK: $APK"
+
+          mapfile -t ABIS < <(
+            unzip -Z1 "$APK" |
+            awk -F/ '$1 == "lib" && NF >= 3 {print $2}' |
+            sort -u
+          )
+
+          echo "Detected APK ABIs: ${ABIS[*]}"
+
+          if [ "${#ABIS[@]}" -ne 1 ] || \
+             [ "${ABIS[0]}" != "$TARGET_ABI" ]; then
+            echo "::error::APK ABI verification failed!"
+            exit 1
+          fi
+
+          cp "$APK" \
+            "dist/WTube-${APK_NAME}-${RELEASE_TAG}.apk"
 
           ls -lh dist/
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: APK-${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}
+          name: WTube-${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
