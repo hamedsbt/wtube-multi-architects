@@ -62,7 +62,9 @@ jobs:
       - name: Checkout latest release
         uses: actions/checkout@v4
         with:
+          repository: WahhaWood/wtube
           ref: ${{ needs.latest-release.outputs.tag }}
+          fetch-depth: 1
 
       - name: Set up JDK
         uses: actions/setup-java@v4
