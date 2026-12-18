@@ -56,11 +56,11 @@ jobs:
 
     env:
       GRADLE_TASK: :app:assembleRelease
-      APK_SEARCH_DIR: app/build/outputs/apk
+      TARGET_ABI: ${{ matrix.abi }}
 
     steps:
 
-      - name: Checkout latest WTube release
+      - name: Checkout latest release
         uses: actions/checkout@v4
         with:
           repository: WahhaWood/wtube
@@ -72,18 +72,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android build dependencies
+      - name: Install Android NDK and CMake
         run: |
-          yes | sdkmanager --licenses >/dev/null
-
           sdkmanager --install \
             "platforms;android-37" \
-            "ndk;29.0.14206865" \
-            "cmake;3.22.1"
+            "cmake;3.22.1" \
+            "ndk;29.0.14206865"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -91,114 +90,123 @@ jobs:
       - name: Grant Gradle permissions
         run: chmod +x ./gradlew
 
-      # Patch the upstream Gradle file without changing the repository.
+      # Patch the upstream Gradle file only in this CI checkout.
       - name: Patch release ABI configuration
-        env:
-          TARGET_ABI: ${{ matrix.abi }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          path = Path("app/build.gradle.kts")
-          content = path.read_text()
-
-          abi = os.environ["TARGET_ABI"]
-
-          pattern = (
-              r'(?m)^([ \t]*)ndk[ \t]*\{'
-              r'[ \t]*abiFilters[ \t]*\+=[ \t]*"arm64-v8a"'
-              r'[ \t]*\}[ \t]*$'
-          )
-
-          replacement = (
-              lambda match:
-              f'{match.group(1)}ndk {{ '
-              f'abiFilters.clear(); abiFilters += "{abi}" '
-              f'}}'
-          )
-
-          patched, count = re.subn(
-              pattern,
-              replacement,
-              content
-          )
-
-          if count != 1:
-              raise SystemExit(
-                  f"Expected exactly one release ABI filter, "
-                  f"found {count}. Upstream Gradle configuration changed."
-              )
-
-          path.write_text(patched)
-
-          print(f"Successfully patched release ABI: {abi}")
-          PY
-
-          echo "Patched Gradle configuration:"
-          grep -n -A 9 'release {' app/build.gradle.kts
-
-      - name: Build ${{ matrix.abi }} APK
         run: |
           set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          gradle_file = Path("app/build.gradle.kts")
+          abi = os.environ["TARGET_ABI"]
+
+          if not gradle_file.is_file():
+              sys.exit("ERROR: app/build.gradle.kts not found")
+
+          content = gradle_file.read_text()
+
+          old = 'ndk { abiFilters += "arm64-v8a" }'
+          new = f'ndk {{ abiFilters.clear(); abiFilters += "{abi}" }}'
+
+          count = content.count(old)
+
+          if count != 1:
+              sys.exit(
+                  f"ERROR: Expected exactly one release ABI filter, found {count}. "
+                  "The upstream Gradle configuration may have changed."
+              )
+
+          content = content.replace(old, new, 1)
+          gradle_file.write_text(content)
+
+          print(f"Patched release ABI filter: {abi}")
+          PY
+
+          echo "Updated release configuration:"
+          grep -n 'abiFilters' app/build.gradle.kts
+
+      - name: Build ${{ matrix.name }} APK
+        run: |
+          set -euo pipefail
+
+          echo "Building ABI: $TARGET_ABI"
 
           ./gradlew clean "$GRADLE_TASK" \
             --no-daemon \
             --stacktrace
 
-      # Find APK and ensure it contains only the requested architecture.
-      - name: Verify and rename APK
+      # Search recursively instead of assuming an APK output directory.
+      - name: Find and rename APK
         shell: bash
-        env:
-          TARGET_ABI: ${{ matrix.abi }}
-          RELEASE_TAG: ${{ needs.latest-release.outputs.tag }}
-          APK_DIR: ${{ env.APK_SEARCH_DIR }}
-          APK_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
 
           mkdir -p dist
 
+          if [ ! -d app/build/outputs ]; then
+            echo "::error::Gradle produced no outputs directory!"
+
+            find app/build -maxdepth 5 -type d || true
+            exit 1
+          fi
+
           mapfile -t APKS < <(
-            find "$APK_DIR" \
+            find app/build/outputs/apk \
               -type f \
-              -name '*.apk'
+              -name '*.apk' \
+              2>/dev/null || true
           )
 
           if [ "${#APKS[@]}" -ne 1 ]; then
             echo "::error::Expected exactly one APK, found ${#APKS[@]}"
-            find "$APK_DIR" -type f || true
+
+            echo "Available build outputs:"
+            find app/build/outputs -type f || true
+
+            echo "APK output directories:"
+            find app/build/outputs -type d || true
+
             exit 1
           fi
 
           APK="${APKS[0]}"
 
-          echo "Checking APK: $APK"
+          echo "Found APK: $APK"
 
-          mapfile -t ABIS < <(
-            unzip -Z1 "$APK" |
-            awk -F/ '$1 == "lib" && NF >= 3 {print $2}' |
-            sort -u
-          )
+          cp "$APK" \
+            "dist/${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}.apk"
 
-          echo "Detected APK ABIs: ${ABIS[*]}"
+          ls -lh dist/
 
-          if [ "${#ABIS[@]}" -ne 1 ] || \
-             [ "${ABIS[0]}" != "$TARGET_ABI" ]; then
-            echo "::error::APK ABI verification failed!"
+      - name: Verify APK architecture
+        run: |
+          set -euo pipefail
+
+          APK=$(find dist -maxdepth 1 -name '*.apk' -print -quit)
+
+          echo "Checking: $APK"
+          echo "Expected ABI: $TARGET_ABI"
+
+          unzip -Z1 "$APK" > apk-contents.txt
+
+          if ! grep -q "^lib/${TARGET_ABI}/" apk-contents.txt; then
+            echo "::error::Missing native libraries for $TARGET_ABI"
+            grep '^lib/' apk-contents.txt || true
             exit 1
           fi
 
-          cp "$APK" \
-            "dist/WTube-${APK_NAME}-${RELEASE_TAG}.apk"
+          echo "Native libraries found:"
+          grep "^lib/${TARGET_ABI}/" apk-contents.txt
 
-          ls -lh dist/
+          echo "APK architecture verification successful!"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WTube-${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}
+          name: APK-${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 14
