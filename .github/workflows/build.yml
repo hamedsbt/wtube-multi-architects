@@ -17,7 +17,8 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
 
     steps:
-      - name: Get latest release tag
+      
+      - name: Get latest release or tag
         id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -29,12 +30,21 @@ jobs:
             --jq '.[0].tagName // empty')
 
           if [ -z "$TAG" ]; then
-            echo "::error::No published releases found in $GITHUB_REPOSITORY"
+            echo "No published releases. Checking Git tags..."
+
+            git fetch --force --tags
+
+            TAG=$(git tag --sort=-version:refname | head -n 1)
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "::error::No releases or Git tags found!"
             exit 1
           fi
 
-          echo "Latest release: $TAG"
+          echo "Selected tag: $TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
 
 
   build:
