@@ -1,0 +1,519 @@
+
+name: Build Multi-Architects and Mirror WTube Releases
+
+on:
+  workflow_dispatch:
+
+  release:
+    types: [published]
+
+  schedule:
+    - cron: '17 3 */3 * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wtube-release-mirror
+  cancel-in-progress: false
+
+jobs:
+
+  latest-release:
+    name: Check upstream WTube release
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      title: ${{ steps.release.outputs.title }}
+      source_sha: ${{ steps.release.outputs.source_sha }}
+      should_build: ${{ steps.release.outputs.should_build }}
+      draft_exists: ${{ steps.release.outputs.draft_exists }}
+
+    steps:
+
+      - name: Fetch latest upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh api \
+            repos/WahhaWood/wtube/releases/latest \
+            > upstream-release.json
+
+          TAG=$(jq -r '.tag_name' upstream-release.json)
+          TITLE=$(jq -r '.name // .tag_name' upstream-release.json)
+          VERSION="${TAG#v}"
+
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "::error::Could not retrieve upstream release!"
+            exit 1
+          fi
+
+          echo "Upstream release: $TAG"
+          echo "Release title: $TITLE"
+
+          SHOULD_BUILD=true
+          DRAFT_EXISTS=false
+
+          if gh api \
+            "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+            > current-release.json 2>/dev/null; then
+
+            DRAFT=$(jq -r '.draft' current-release.json)
+
+            if [ "$DRAFT" = "false" ]; then
+              echo "Release $TAG already published in this repository."
+              SHOULD_BUILD=false
+            else
+              echo "A draft release exists. It will be updated."
+              DRAFT_EXISTS=true
+            fi
+          else
+            echo "Release $TAG does not exist in this repository."
+          fi
+
+          SOURCE_SHA=$(git ls-remote \
+            https://github.com/WahhaWood/wtube.git \
+            "refs/tags/${TAG}^{}" \
+            "refs/tags/${TAG}" | \
+            awk -v ref="refs/tags/$TAG" '
+              $2 == ref { direct=$1 }
+              $2 == ref "^{}" { peeled=$1 }
+              END {
+                if (peeled != "") print peeled
+                else print direct
+              }
+            ')
+
+          if [ -z "$SOURCE_SHA" ]; then
+            echo "::error::Could not resolve upstream tag commit!"
+            exit 1
+          fi
+
+          echo "Source commit: $SOURCE_SHA"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "draft_exists=$DRAFT_EXISTS" >> "$GITHUB_OUTPUT"
+
+          jq -r '.body // ""' upstream-release.json \
+            > release-notes.md
+
+      - name: Save upstream release notes
+        if: steps.release.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-metadata
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: latest-release
+
+    if: needs.latest-release.outputs.should_build == 'true'
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ARMv7
+            abi: armeabi-v7a
+            suffix: arm7
+
+          - name: ARM64
+            abi: arm64-v8a
+            suffix: arm64
+
+          - name: x86_64
+            abi: x86_64
+            suffix: x86_64
+
+    env:
+      GRADLE_TASK: :app:assembleRelease
+      TARGET_ABI: ${{ matrix.abi }}
+      APK_SUFFIX: ${{ matrix.suffix }}
+
+    steps:
+
+      - name: Checkout upstream release
+        uses: actions/checkout@v4
+        with:
+          repository: WahhaWood/wtube
+          ref: ${{ needs.latest-release.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android NDK and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sdkmanager --install \
+            "platforms;android-37.0" \
+            "cmake;3.22.1" \
+            "ndk;29.0.14206865"
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+
+          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && \
+             [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s android-37.0 "$SDK_ROOT/platforms/android-37"
+          fi
+
+          echo "Installed Android platforms:"
+          ls -la "$SDK_ROOT/platforms/"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Gradle permissions
+        run: chmod +x ./gradlew
+
+      # Decode the signing keystore from GitHub secrets.
+      - name: Prepare Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is missing!"
+            exit 1
+          fi
+
+          KEYSTORE="$RUNNER_TEMP/wtube-release.jks"
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" \
+            | base64 --decode > "$KEYSTORE"
+
+          chmod 600 "$KEYSTORE"
+
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "::error::Keystore is empty!"
+            exit 1
+          fi
+
+          echo "Signing keystore prepared."
+
+      # Patch the upstream Gradle file only in this CI checkout.
+      - name: Patch ABI and signing configuration
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          gradle_file = Path("app/build.gradle.kts")
+          abi = os.environ["TARGET_ABI"]
+
+          if not gradle_file.is_file():
+              sys.exit("ERROR: app/build.gradle.kts not found")
+
+          content = gradle_file.read_text()
+
+          replacements = [
+              (
+                  'ndk { abiFilters += "arm64-v8a" }',
+                  f'ndk {{ abiFilters.clear(); abiFilters += "{abi}" }}'
+              ),
+              (
+                  'keyAlias = "wtube"',
+                  'keyAlias = providers.gradleProperty("wtube.keystore.alias").get()'
+              ),
+              (
+                  'keyPassword = providers.gradleProperty("wtube.keystore.password").get()',
+                  'keyPassword = providers.gradleProperty("wtube.key.password").get()'
+              )
+          ]
+
+          for old, new in replacements:
+              count = content.count(old)
+
+              if count != 1:
+                  sys.exit(
+                      f"ERROR: Expected exactly one occurrence of:\n{old}\n"
+                      f"Found: {count}. Upstream Gradle configuration may have changed."
+                  )
+
+              content = content.replace(old, new, 1)
+
+          gradle_file.write_text(content)
+
+          print(f"Release ABI configured: {abi}")
+          print("Release signing configuration patched.")
+          PY
+
+          grep -n 'abiFilters' app/build.gradle.kts
+
+      - name: Build and sign ${{ matrix.name }} APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || \
+             [ -z "$ANDROID_KEY_ALIAS" ] || \
+             [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::One or more signing secrets are missing!"
+            exit 1
+          fi
+
+          echo "Building $TARGET_ABI"
+
+          ./gradlew clean "$GRADLE_TASK" \
+            -Pwtube.keystore="$RUNNER_TEMP/wtube-release.jks" \
+            -Pwtube.keystore.password="$ANDROID_KEYSTORE_PASSWORD" \
+            -Pwtube.keystore.alias="$ANDROID_KEY_ALIAS" \
+            -Pwtube.key.password="$ANDROID_KEY_PASSWORD" \
+            --no-daemon \
+            --stacktrace
+
+      - name: Find and rename signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          if [ ! -d app/build/outputs ]; then
+            echo "::error::Gradle produced no outputs directory!"
+            find app/build -maxdepth 5 -type d || true
+            exit 1
+          fi
+
+          mapfile -t APKS < <(
+            find app/build/outputs/apk \
+              -type f \
+              -name '*.apk' \
+              2>/dev/null || true
+          )
+
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one APK, found ${#APKS[@]}"
+            find app/build/outputs -type f || true
+            exit 1
+          fi
+
+          APK="${APKS[0]}"
+
+          VERSION="${{ needs.latest-release.outputs.version }}"
+          OUTPUT="WTube-${VERSION}_${APK_SUFFIX}_signed.apk"
+
+          cp "$APK" "dist/$OUTPUT"
+
+          echo "Created: $OUTPUT"
+          ls -lh dist/
+
+      - name: Verify APK architecture and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find dist -maxdepth 1 -name '*.apk' -print -quit)
+
+          echo "Checking: $APK"
+          echo "Expected ABI: $TARGET_ABI"
+
+          unzip -Z1 "$APK" > apk-contents.txt
+
+          if ! grep -q "^lib/${TARGET_ABI}/" apk-contents.txt; then
+            echo "::error::Missing native libraries for $TARGET_ABI"
+            grep '^lib/' apk-contents.txt || true
+            exit 1
+          fi
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -type f -name apksigner | sort -V | tail -n 1)
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found!"
+            exit 1
+          fi
+
+          "$APKSIGNER" verify --verbose "$APK"
+
+          echo "APK architecture and signature verified."
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: APK-${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+
+  publish:
+    name: Publish mirrored WTube release
+    needs:
+      - latest-release
+      - build
+
+    if: needs.latest-release.outputs.should_build == 'true'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.latest-release.outputs.tag }}
+      SOURCE_SHA: ${{ needs.latest-release.outputs.source_sha }}
+      RELEASE_TITLE: ${{ needs.latest-release.outputs.title }}
+
+    steps:
+
+      - name: Checkout destination repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download signed APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: APK-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download upstream release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-metadata
+          path: release-metadata
+
+      - name: Verify release assets
+        run: |
+          set -euo pipefail
+
+          echo "Release tag: $TAG"
+          echo "Source commit: $SOURCE_SHA"
+
+          ls -lh dist/
+
+          COUNT=$(find dist -maxdepth 1 -name '*.apk' | wc -l)
+
+          if [ "$COUNT" -ne 3 ]; then
+            echo "::error::Expected 3 APKs, found $COUNT"
+            exit 1
+          fi
+
+          test -f release-metadata/release-notes.md
+
+      # Create the upstream tag in the destination repository.
+      - name: Mirror upstream Git tag
+        run: |
+          set -euo pipefail
+
+          REMOTE_INFO=$(git ls-remote origin \
+            "refs/tags/$TAG" \
+            "refs/tags/$TAG^{}")
+
+          REMOTE_SHA=$(printf '%s\n' "$REMOTE_INFO" | \
+            awk -v ref="refs/tags/$TAG" '
+              $2 == ref { direct=$1 }
+              $2 == ref "^{}" { peeled=$1 }
+              END {
+                if (peeled != "") print peeled
+                else print direct
+              }
+            ')
+
+          if [ -n "$REMOTE_SHA" ]; then
+            if [ "$REMOTE_SHA" != "$SOURCE_SHA" ]; then
+              echo "::error::Destination tag exists but points to a different commit!"
+              echo "Destination: $REMOTE_SHA"
+              echo "Upstream:    $SOURCE_SHA"
+              exit 1
+            fi
+
+            echo "Matching tag already exists."
+          else
+            git fetch --no-tags \
+              https://github.com/WahhaWood/wtube.git \
+              "refs/tags/$TAG:refs/tags/$TAG"
+
+            git push origin \
+              "refs/tags/$TAG:refs/tags/$TAG"
+          fi
+
+      # Publish new release or complete an existing draft.
+      - name: Publish mirrored release
+        run: |
+          set -euo pipefail
+
+          if gh api \
+            "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+            > current-release.json 2>/dev/null; then
+
+            DRAFT=$(jq -r '.draft' current-release.json)
+
+            if [ "$DRAFT" = "false" ]; then
+              echo "Release is already published."
+              exit 0
+            fi
+
+            echo "Updating existing draft release..."
+
+            gh release upload "$TAG" dist/*.apk \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release-metadata/release-notes.md \
+              --draft=false \
+              --latest
+
+          else
+            echo "Creating new mirrored release..."
+
+            gh release create "$TAG" dist/*.apk \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release-metadata/release-notes.md \
+              --verify-tag \
+              --latest
+          fi
+
+          echo "Release publication completed!"
+
+      - name: Show published release
+        run: |
+          echo "Release: $TAG"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Assets:"
+          ls -lh dist/
