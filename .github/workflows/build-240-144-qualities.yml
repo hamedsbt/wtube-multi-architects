@@ -25,7 +25,7 @@ env:
 jobs:
 
   # ==================================================
-  # 1. Find the latest upstream release
+  # 1. Find latest upstream release
   # ==================================================
 
   latest-release:
@@ -38,15 +38,13 @@ jobs:
       release_tag: ${{ steps.release.outputs.release_tag }}
       title: ${{ steps.release.outputs.title }}
       should_build: ${{ steps.release.outputs.should_build }}
-      draft_exists: ${{ steps.release.outputs.draft_exists }}
 
     steps:
-
       - name: Fetch latest upstream release
         id: release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        shell: bash
         run: |
           set -euo pipefail
 
@@ -55,21 +53,16 @@ jobs:
 
           TAG=$(jq -r '.tag_name // empty' upstream-release.json)
           TITLE=$(jq -r '.name // .tag_name' upstream-release.json)
-          VERSION="${TAG#v}"
 
           if [ -z "$TAG" ]; then
             echo "::error::Could not retrieve upstream release!"
             exit 1
           fi
 
+          VERSION="${TAG#v}"
           RELEASE_TAG="${TAG}-added-240-144-qualities"
 
-          echo "Upstream release: $TAG"
-          echo "Version: $VERSION"
-          echo "Patched release: $RELEASE_TAG"
-
           SHOULD_BUILD=true
-          DRAFT_EXISTS=false
 
           if gh api \
             "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
@@ -82,16 +75,21 @@ jobs:
               SHOULD_BUILD=false
             else
               echo "Existing draft will be updated."
-              DRAFT_EXISTS=true
             fi
           fi
 
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
-          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
-          echo "draft_exists=$DRAFT_EXISTS" >> "$GITHUB_OUTPUT"
+          echo "Upstream: $TAG"
+          echo "Version: $VERSION"
+          echo "Patched release: $RELEASE_TAG"
+          echo "Should build: $SHOULD_BUILD"
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "release_tag=$RELEASE_TAG"
+            echo "title=$TITLE"
+            echo "should_build=$SHOULD_BUILD"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Save upstream release description
         if: steps.release.outputs.should_build == 'true'
@@ -114,7 +112,7 @@ jobs:
 
 
   # ==================================================
-  # 2. Patch upstream source and update dedicated branch
+  # 2. Patch upstream source and update destination branch
   # ==================================================
 
   update-branch:
@@ -129,15 +127,18 @@ jobs:
       commit_sha: ${{ steps.push.outputs.commit_sha }}
 
     steps:
-
       - name: Checkout upstream release
         uses: actions/checkout@v4
         with:
           repository: WahhaWood/wtube
           ref: ${{ needs.latest-release.outputs.tag }}
           fetch-depth: 1
+          persist-credentials: false
 
-     
+      # -----------------------------------------------
+      # Patch every integer quality list
+      # -----------------------------------------------
+
       - name: Patch all Kotlin quality lists
         shell: bash
         run: |
@@ -153,7 +154,6 @@ jobs:
           if not root.is_dir():
               sys.exit("ERROR: app/src does not exist!")
 
-          # Match Kotlin property declarations, including private properties.
           declaration = re.compile(
               r'\b(?:private\s+|internal\s+|public\s+)?'
               r'(?:val|var)\s+'
@@ -163,7 +163,6 @@ jobs:
               re.MULTILINE
           )
 
-          # "Qualities" is spelled differently from "Quality".
           quality_name = re.compile(
               r'qualit(?:y|ies)',
               re.IGNORECASE
@@ -181,11 +180,9 @@ jobs:
               depth = 0
 
               for index in range(opening, len(text)):
-                  char = text[index]
-
-                  if char == '(':
+                  if text[index] == '(':
                       depth += 1
-                  elif char == ')':
+                  elif text[index] == ')':
                       depth -= 1
 
                       if depth == 0:
@@ -213,19 +210,13 @@ jobs:
                   )
 
                   if closing == -1:
-                      print(
-                          f"WARNING: Unclosed list in {file}: {name}"
-                      )
+                      print(f"WARNING: Unclosed list: {file}: {name}")
                       continue
 
                   body = content[opening + 1:closing]
 
-                  # Never modify expressions or non-integer lists.
                   if not re.fullmatch(r'[\s,\d]*', body):
-                      print(
-                          f"SKIPPED non-integer list: "
-                          f"{file}: {name}"
-                      )
+                      print(f"SKIPPED non-integer list: {file}: {name}")
                       continue
 
                   values = [
@@ -235,33 +226,25 @@ jobs:
 
                   found.add(normalized_name)
 
-                  # Add 240p and 144p, retaining descending order.
                   updated = sorted(
                       set(values) | {240, 144},
-                      key=lambda value: (
-                          value != 0,
-                          -value
-                      )
+                      key=lambda value: (value != 0, -value)
                   )
 
                   if values == updated:
                       print(f"Already patched: {file}: {name}")
                       continue
 
-                  new_body = ", ".join(map(str, updated))
-
                   replacements.append((
                       opening + 1,
                       closing,
-                      new_body
+                      ", ".join(map(str, updated))
                   ))
 
                   modified.append(
-                      f"{file}: {name}: "
-                      f"{values} -> {updated}"
+                      f"{file}: {name}: {values} -> {updated}"
                   )
 
-              # Apply replacements backwards to preserve offsets.
               for start, end, replacement in reversed(replacements):
                   content = (
                       content[:start]
@@ -272,11 +255,8 @@ jobs:
               if replacements:
                   file.write_text(content, encoding="utf-8")
 
-          print("\nQuality lists found:")
-          for name in sorted(found):
-              print("  +", name)
-
           print("\nModified declarations:")
+
           for item in modified:
               print("  +", item)
 
@@ -284,24 +264,17 @@ jobs:
 
           if missing:
               sys.exit(
-                  "\nERROR: Required quality declarations "
-                  "were not found: "
+                  "ERROR: Required quality declarations not found: "
                   + ", ".join(sorted(missing))
-                  + "\nCheck the checked-out upstream tag "
-                  "and Kotlin source structure."
               )
 
-          print(
-              "\nSUCCESS: All required quality lists "
-              "were found and processed."
-          )
+          print("\nSUCCESS: Required quality lists found.")
           PY
 
-          echo ""
-          echo "Verifying patched declarations:"
-          grep -RnE 'QualityChoices|ListQualities' app/src
+      # -----------------------------------------------
+      # Verify exact quality declarations
+      # -----------------------------------------------
 
-      
       - name: Verify 240p and 144p quality patches
         shell: bash
         run: |
@@ -315,16 +288,15 @@ jobs:
           checks = {
               "app/src/main/kotlin/dev/wahha/wtube/data/Settings.kt":
                   "QualityChoices",
+
               "app/src/main/kotlin/dev/wahha/wtube/ui/downloads/DownloadSheet.kt":
                   "ListQualities",
           }
 
-          expected_values = {144, 240}
-
           def extract_list(content, name):
-              # Match the declaration regardless of private visibility.
               pattern = re.compile(
-                  r'\b(?:val|var)\s+'
+                  r'\b(?:private\s+|internal\s+|public\s+)?'
+                  r'(?:val|var)\s+'
                   + re.escape(name)
                   + r'\s*=\s*listOf\s*\(',
                   re.MULTILINE
@@ -349,7 +321,7 @@ jobs:
 
                           if not re.fullmatch(r'[\s,\d]+', body):
                               raise ValueError(
-                                  f"{name}: list contains non-integer expressions"
+                                  f"{name}: non-integer list"
                               )
 
                           return [
@@ -357,7 +329,7 @@ jobs:
                               for x in re.findall(r'\d+', body)
                           ]
 
-              raise ValueError(f"{name}: unclosed listOf declaration")
+              raise ValueError(f"{name}: unclosed list")
 
           errors = []
 
@@ -377,22 +349,28 @@ jobs:
                   continue
 
               if values is None:
-                  errors.append(
-                      f"{filename}: declaration {name} not found"
-                  )
+                  errors.append(f"{name} not found in {filename}")
                   continue
 
-              missing = expected_values - set(values)
+              missing = {144, 240} - set(values)
 
               if missing:
                   errors.append(
-                      f"{filename}: missing resolutions {sorted(missing)}"
+                      f"{name}: missing {sorted(missing)}"
                   )
                   continue
 
               if len(values) != len(set(values)):
+                  errors.append(f"{name}: duplicate values")
+
+                  continue
+
+              if values != sorted(
+                  values,
+                  key=lambda x: (x != 0, -x)
+              ):
                   errors.append(
-                      f"{filename}: duplicate quality values {values}"
+                      f"{name}: unexpected quality ordering {values}"
                   )
                   continue
 
@@ -407,35 +385,25 @@ jobs:
 
               sys.exit(1)
 
-          print("\nSUCCESS: Both quality lists contain 240p and 144p.")
+          print("\nSUCCESS: Both quality lists verified.")
           PY
 
       - name: Show patched source
         run: |
           set -euo pipefail
 
-          echo "QualityChoices:"
-          grep -n -A 2 'QualityChoices' \
-            app/src/main/kotlin/dev/wahha/wtube/data/Settings.kt
+          grep -RnE 'QualityChoices|ListQualities' app/src
 
-          echo
-          echo "ListQualities:"
-          grep -n -A 2 'ListQualities' \
-            app/src/main/kotlin/dev/wahha/wtube/ui/downloads/DownloadSheet.kt
+      # -----------------------------------------------
+      # Commit and push patched branch
+      # -----------------------------------------------
 
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-      
       - name: Push patched source to destination branch
         id: push
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          PATCH_BRANCH: with-240-and-144-qualities
+          PATCH_BRANCH: ${{ env.PATCH_BRANCH }}
         run: |
           set -euo pipefail
 
@@ -444,11 +412,10 @@ jobs:
             exit 1
           fi
 
-          # Configure commit identity.
           git config user.name "WTube Actions"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email \
+            "github-actions[bot]@users.noreply.github.com"
 
-          # Commit patched Kotlin files.
           git add app/src/main
 
           if ! git diff --cached --quiet; then
@@ -459,24 +426,27 @@ jobs:
 
           COMMIT_SHA=$(git rev-parse HEAD)
 
-          # Authenticate explicitly with RELEASE_TOKEN.
-          git remote remove destination 2>/dev/null || true
-
+          # Use a clean HTTPS remote without embedded credentials.
           git remote add destination \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            "https://github.com/${GITHUB_REPOSITORY}.git"
 
-          # Push only the intended branch.
-          git push destination \
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+
+          # Explicitly authenticate with RELEASE_TOKEN.
+          git -c http.extraheader= \
+            -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH}" \
+            push destination \
             "HEAD:refs/heads/${PATCH_BRANCH}" \
             --force
 
           echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
 
-          echo "Successfully updated branch: $PATCH_BRANCH"
+          echo "Branch updated: $PATCH_BRANCH"
           echo "Commit: $COMMIT_SHA"
 
+
   # ==================================================
-  # 3. Build ARMv7, ARM64 and x86_64 APKs
+  # 3. Build and sign ARMv7, ARM64 and x86_64 APKs
   # ==================================================
 
   build:
@@ -494,7 +464,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-
           - name: ARMv7
             abi: armeabi-v7a
             suffix: arm7
@@ -512,12 +481,12 @@ jobs:
       APK_SUFFIX: ${{ matrix.suffix }}
 
     steps:
-
       - name: Checkout patched branch commit
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.update-branch.outputs.commit_sha }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -557,6 +526,10 @@ jobs:
       - name: Grant Gradle permissions
         run: chmod +x ./gradlew
 
+      # -----------------------------------------------
+      # Decode signing keystore
+      # -----------------------------------------------
+
       - name: Prepare Android signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -582,10 +555,14 @@ jobs:
 
           echo "Signing keystore prepared."
 
+      # -----------------------------------------------
+      # Configure ABI and signing
+      # -----------------------------------------------
+
       - name: Patch release ABI and signing configuration
+        shell: bash
         env:
           TARGET_ABI: ${{ matrix.abi }}
-        shell: bash
         run: |
           set -euo pipefail
 
@@ -632,17 +609,20 @@ jobs:
 
           print(f"Release ABI configured: {abi}")
           print("Release signing configuration patched.")
-
           PY
 
           grep -n 'abiFilters' app/build.gradle.kts
 
+      # -----------------------------------------------
+      # Build signed APK
+      # -----------------------------------------------
+
       - name: Build and sign ${{ matrix.name }} APK
+        shell: bash
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        shell: bash
         run: |
           set -euo pipefail
 
@@ -662,6 +642,10 @@ jobs:
             -Pwtube.key.password="$ANDROID_KEY_PASSWORD" \
             --no-daemon \
             --stacktrace
+
+      # -----------------------------------------------
+      # Rename APK
+      # -----------------------------------------------
 
       - name: Find and rename signed APK
         shell: bash
@@ -691,6 +675,10 @@ jobs:
 
           echo "Created: $OUTPUT"
           ls -lh dist/
+
+      # -----------------------------------------------
+      # Verify architecture and signature
+      # -----------------------------------------------
 
       - name: Verify APK architecture and signature
         shell: bash
@@ -737,7 +725,7 @@ jobs:
 
 
   # ==================================================
-  # 4. Publish separate branch-specific release
+  # 4. Publish separate patched release
   # ==================================================
 
   publish:
@@ -753,7 +741,7 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: write
+      contents: read
 
     env:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
@@ -763,13 +751,13 @@ jobs:
       PATCH_BRANCH: with-240-and-144-qualities
 
     steps:
-
-      - name: Checkout patched branch
+      - name: Checkout patched branch commit
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.update-branch.outputs.commit_sha }}
           token: ${{ secrets.RELEASE_TOKEN }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download signed APKs
         uses: actions/download-artifact@v4
@@ -783,6 +771,10 @@ jobs:
         with:
           name: release-metadata
           path: release-metadata
+
+      # -----------------------------------------------
+      # Validate all release assets
+      # -----------------------------------------------
 
       - name: Verify release assets
         shell: bash
@@ -811,25 +803,39 @@ jobs:
 
           test -f release-metadata/release-notes.md
 
+      # -----------------------------------------------
+      # Push patched release tag using PAT
+      # -----------------------------------------------
+
       - name: Create and push patched release tag
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
 
           COMMIT_SHA="${{ needs.update-branch.outputs.commit_sha }}"
 
-          git config user.name "github-actions[bot]"
+          git config user.name "WTube Actions"
           git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
+            "github-actions[bot]@users.noreply.github.com"
 
           git tag -f "$TAG" "$COMMIT_SHA"
 
-          git push origin \
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+
+          git -c http.extraheader= \
+            -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH}" \
+            push origin \
             "refs/tags/$TAG:refs/tags/$TAG" \
             --force
 
           echo "Created patched tag: $TAG"
           echo "Commit: $COMMIT_SHA"
+
+      # -----------------------------------------------
+      # Create draft, upload assets, then publish
+      # -----------------------------------------------
 
       - name: Create or update patched GitHub release
         shell: bash
@@ -854,28 +860,9 @@ jobs:
 
             echo "Updating existing draft release."
 
-            gh release upload "$TAG" dist/*.apk \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
-
-            jq -n \
-              --arg name "$RELEASE_NAME" \
-              --arg body "$(cat "$NOTES")" \
-              '{
-                name: $name,
-                body: $body,
-                draft: false,
-                make_latest: "false"
-              }' > release-payload.json
-
-            gh api \
-              --method PATCH \
-              "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-              --input release-payload.json
-
           else
 
-            echo "Creating new patched release."
+            echo "Creating new draft release."
 
             jq -n \
               --arg tag "$TAG" \
@@ -887,20 +874,41 @@ jobs:
                 target_commitish: $branch,
                 name: $name,
                 body: $body,
-                draft: false,
-                prerelease: false,
-                make_latest: "false"
+                draft: true,
+                prerelease: false
               }' > release-payload.json
 
             gh api \
               --method POST \
               "repos/${GITHUB_REPOSITORY}/releases" \
-              --input release-payload.json
+              --input release-payload.json \
+              > current-release.json
 
-            gh release upload "$TAG" dist/*.apk \
-              --repo "$GITHUB_REPOSITORY"
+            RELEASE_ID=$(jq -r '.id' current-release.json)
 
           fi
+
+          # Upload all APK assets before publishing.
+          gh release upload "$TAG" dist/*.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          # Publish the completed release.
+          jq -n \
+            --arg name "$RELEASE_NAME" \
+            --arg body "$(cat "$NOTES")" \
+            '{
+              name: $name,
+              body: $body,
+              draft: false,
+              prerelease: false,
+              make_latest: "false"
+            }' > release-payload.json
+
+          gh api \
+            --method PATCH \
+            "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            --input release-payload.json
 
           echo "Patched release publication completed!"
 
