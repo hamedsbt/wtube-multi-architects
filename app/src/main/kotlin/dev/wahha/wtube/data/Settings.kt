@@ -155,7 +155,7 @@ object Settings {
     private val MobileDataSaver = booleanPreferencesKey("mobile_data_saver")
 
     /** Choices for [MaxQuality] and [MaxQualityMobile], 0 first. */
-    val QualityChoices = listOf(0, 2160, 1440, 1080, 720, 480, 360)
+    val QualityChoices = listOf(0, 2160, 1440, 1080, 720, 480, 360, 240, 144)
     val DoubleTapChoices = listOf(5, 10, 15, 30)
 
     /** Width of each side's swipe zone per [AppSettings.gestureZone], as a share of the video's width. */

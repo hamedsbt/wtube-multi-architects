@@ -120,7 +120,7 @@ fun DownloadSheet(video: VideoItem, onDismiss: () -> Unit) {
 }
 
 /** Qualities a whole list is saved at: each video gets the best it has up to the pick. */
-private val ListQualities = listOf(1080, 720, 480, 360)
+private val ListQualities = listOf(1080, 720, 480, 360, 240, 144)
 
 /** What to save of a whole playlist: a quality cap for every video, or the sound alone. [onPick] gets (audioOnly, height). */
 @OptIn(ExperimentalMaterial3Api::class)
