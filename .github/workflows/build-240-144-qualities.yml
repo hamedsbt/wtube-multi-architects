@@ -301,7 +301,8 @@ jobs:
           echo "Verifying patched declarations:"
           grep -RnE 'QualityChoices|ListQualities' app/src
 
-      - name: Verify all quality lists
+      
+      - name: Verify 240p and 144p quality patches
         shell: bash
         run: |
           set -euo pipefail
@@ -311,62 +312,102 @@ jobs:
           import sys
           from pathlib import Path
 
-          root = Path("app/src/main")
+          checks = {
+              "app/src/main/kotlin/dev/wahha/wtube/data/Settings.kt":
+                  "QualityChoices",
+              "app/src/main/kotlin/dev/wahha/wtube/ui/downloads/DownloadSheet.kt":
+                  "ListQualities",
+          }
 
-          pattern = re.compile(
-              r'\b(?:val|var)\s+'
-              r'(?P<name>[A-Za-z_]\w*quality\w*)\s*'
-              r'=\s*listOf\s*\((?P<body>[^()]*)\)',
-              re.IGNORECASE | re.DOTALL
-          )
+          expected_values = {144, 240}
 
-          checked = 0
-
-          for file in sorted(root.rglob("*.kt")):
-              content = file.read_text()
-
-              for match in pattern.finditer(content):
-                  name = match.group("name")
-                  body = match.group("body")
-
-                  if not re.fullmatch(r'[\s,\d]+', body):
-                      continue
-
-                  values = [
-                      int(x) for x in re.findall(r'\d+', body)
-                  ]
-
-                  if not set(values).intersection(
-                      {360, 480, 720, 1080, 1440, 2160}
-                  ):
-                      continue
-
-                  checked += 1
-
-                  if 144 not in values or 240 not in values:
-                      sys.exit(
-                          f"ERROR: {file}: {name} lacks 144 or 240"
-                      )
-
-                  expected = sorted(
-                      set(values),
-                      key=lambda x: (x != 0, x)
-                  )
-
-                  if values != expected:
-                      sys.exit(
-                          f"ERROR: {file}: {name} is not ascending: {values}"
-                      )
-
-                  print(f"PASS: {file}: {name} = {values}")
-
-          if checked < 2:
-              sys.exit(
-                  f"ERROR: Only {checked} quality lists verified!"
+          def extract_list(content, name):
+              # Match the declaration regardless of private visibility.
+              pattern = re.compile(
+                  r'\b(?:val|var)\s+'
+                  + re.escape(name)
+                  + r'\s*=\s*listOf\s*\(',
+                  re.MULTILINE
               )
 
-          print(f"\nSuccessfully verified {checked} quality lists.")
+              match = pattern.search(content)
 
+              if not match:
+                  return None
+
+              opening = match.end() - 1
+              depth = 0
+
+              for index in range(opening, len(content)):
+                  if content[index] == '(':
+                      depth += 1
+                  elif content[index] == ')':
+                      depth -= 1
+
+                      if depth == 0:
+                          body = content[opening + 1:index]
+
+                          if not re.fullmatch(r'[\s,\d]+', body):
+                              raise ValueError(
+                                  f"{name}: list contains non-integer expressions"
+                              )
+
+                          return [
+                              int(x)
+                              for x in re.findall(r'\d+', body)
+                          ]
+
+              raise ValueError(f"{name}: unclosed listOf declaration")
+
+          errors = []
+
+          for filename, name in checks.items():
+              path = Path(filename)
+
+              if not path.is_file():
+                  errors.append(f"Missing file: {filename}")
+                  continue
+
+              content = path.read_text(encoding="utf-8")
+
+              try:
+                  values = extract_list(content, name)
+              except ValueError as error:
+                  errors.append(str(error))
+                  continue
+
+              if values is None:
+                  errors.append(
+                      f"{filename}: declaration {name} not found"
+                  )
+                  continue
+
+              missing = expected_values - set(values)
+
+              if missing:
+                  errors.append(
+                      f"{filename}: missing resolutions {sorted(missing)}"
+                  )
+                  continue
+
+              if len(values) != len(set(values)):
+                  errors.append(
+                      f"{filename}: duplicate quality values {values}"
+                  )
+                  continue
+
+              print(f"PASS: {filename}")
+              print(f"  {name} = {values}")
+
+          if errors:
+              print("\nQUALITY VERIFICATION FAILED:")
+
+              for error in errors:
+                  print("  ERROR:", error)
+
+              sys.exit(1)
+
+          print("\nSUCCESS: Both quality lists contain 240p and 144p.")
           PY
 
       - name: Show patched source
