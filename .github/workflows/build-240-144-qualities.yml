@@ -429,36 +429,51 @@ jobs:
           git config user.email \
             "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Commit and push patched branch
+      
+      - name: Push patched source to destination branch
         id: push
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          PATCH_BRANCH: with-240-and-144-qualities
         run: |
           set -euo pipefail
 
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::RELEASE_TOKEN is missing!"
+            exit 1
+          fi
+
+          # Configure commit identity.
+          git config user.name "WTube Actions"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Commit patched Kotlin files.
           git add app/src/main
 
-          if git diff --cached --quiet; then
-            echo "No source changes required."
+          if ! git diff --cached --quiet; then
+            git commit -m "Add 144p and 240p quality options"
           else
-            git commit -m \
-              "Add 144p and 240p quality options"
+            echo "No source changes required."
           fi
 
           COMMIT_SHA=$(git rev-parse HEAD)
 
+          # Authenticate explicitly with RELEASE_TOKEN.
+          git remote remove destination 2>/dev/null || true
+
           git remote add destination \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
+          # Push only the intended branch.
           git push destination \
-            "HEAD:refs/heads/$PATCH_BRANCH" \
+            "HEAD:refs/heads/${PATCH_BRANCH}" \
             --force
 
           echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
 
-          echo "Updated branch: $PATCH_BRANCH"
+          echo "Successfully updated branch: $PATCH_BRANCH"
           echo "Commit: $COMMIT_SHA"
-
 
   # ==================================================
   # 3. Build ARMv7, ARM64 and x86_64 APKs
@@ -738,7 +753,7 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: read
+      contents: write
 
     env:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
