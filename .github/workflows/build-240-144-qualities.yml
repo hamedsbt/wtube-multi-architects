@@ -137,6 +137,7 @@ jobs:
           ref: ${{ needs.latest-release.outputs.tag }}
           fetch-depth: 1
 
+     
       - name: Patch all Kotlin quality lists
         shell: bash
         run: |
@@ -147,96 +148,158 @@ jobs:
           import sys
           from pathlib import Path
 
-          root = Path("app/src/main")
+          root = Path("app/src")
 
           if not root.is_dir():
-              sys.exit("ERROR: app/src/main does not exist!")
+              sys.exit("ERROR: app/src does not exist!")
 
-          # Match Kotlin listOf declarations whose variable names
-          # contain "quality", including private and multiline lists.
-          pattern = re.compile(
-              r'(?P<prefix>\b(?:val|var)\s+'
-              r'(?P<name>[A-Za-z_]\w*quality\w*)\s*=\s*listOf\s*\()'
-              r'(?P<body>[^()]*)'
-              r'\)',
-              re.IGNORECASE | re.DOTALL
+          # Match Kotlin property declarations, including private properties.
+          declaration = re.compile(
+              r'\b(?:private\s+|internal\s+|public\s+)?'
+              r'(?:val|var)\s+'
+              r'(?P<name>[A-Za-z_]\w*)'
+              r'(?:\s*:\s*[^=\n]+)?'
+              r'\s*=\s*listOf\s*\(',
+              re.MULTILINE
           )
 
-          patched = []
-          found = set()
+          # "Qualities" is spelled differently from "Quality".
+          quality_name = re.compile(
+              r'qualit(?:y|ies)',
+              re.IGNORECASE
+          )
 
-          def patch_list(match):
-              name = match.group("name")
-              body = match.group("body")
-
-              # Do not modify expressions, variables or non-integer lists.
-              if not re.fullmatch(r'[\s,\d]+', body):
-                  return match.group(0)
-
-              values = [
-                  int(value)
-                  for value in re.findall(r'\d+', body)
-              ]
-
-              if not set(values).intersection(
-                  {360, 480, 720, 1080, 1440, 2160}
-              ):
-                  return match.group(0)
-
-              found.add(name.lower())
-
-              original = values.copy()
-
-              # Add the required resolutions.
-              values = sorted(
-                  set(values) | {144, 240},
-                  key=lambda value: (value != 0, value)
-              )
-
-              if values == original:
-                  return match.group(0)
-
-              patched.append(
-                  f"{name}: {original} -> {values}"
-              )
-
-              return (
-                  match.group("prefix")
-                  + ", ".join(map(str, values))
-                  + ")"
-              )
-
-          for file in sorted(root.rglob("*.kt")):
-              content = file.read_text()
-
-              updated = pattern.sub(patch_list, content)
-
-              if updated != content:
-                  file.write_text(updated)
-
-          print("\nPatched quality lists:")
-
-          for item in patched:
-              print("  +", item)
-
-          print(f"\nTotal modified lists: {len(patched)}")
-
-          # Ensure the two known critical lists exist.
           required = {
               "qualitychoices",
               "listqualities"
           }
 
+          found = set()
+          modified = []
+
+          def find_closing_parenthesis(text, opening):
+              depth = 0
+
+              for index in range(opening, len(text)):
+                  char = text[index]
+
+                  if char == '(':
+                      depth += 1
+                  elif char == ')':
+                      depth -= 1
+
+                      if depth == 0:
+                          return index
+
+              return -1
+
+          for file in sorted(root.rglob("*.kt")):
+              content = file.read_text(encoding="utf-8")
+              matches = list(declaration.finditer(content))
+
+              replacements = []
+
+              for match in matches:
+                  name = match.group("name")
+
+                  if not quality_name.search(name):
+                      continue
+
+                  normalized_name = name.lower()
+
+                  opening = match.end() - 1
+                  closing = find_closing_parenthesis(
+                      content, opening
+                  )
+
+                  if closing == -1:
+                      print(
+                          f"WARNING: Unclosed list in {file}: {name}"
+                      )
+                      continue
+
+                  body = content[opening + 1:closing]
+
+                  # Never modify expressions or non-integer lists.
+                  if not re.fullmatch(r'[\s,\d]*', body):
+                      print(
+                          f"SKIPPED non-integer list: "
+                          f"{file}: {name}"
+                      )
+                      continue
+
+                  values = [
+                      int(value)
+                      for value in re.findall(r'\d+', body)
+                  ]
+
+                  found.add(normalized_name)
+
+                  # Add 240p and 144p, retaining descending order.
+                  updated = sorted(
+                      set(values) | {240, 144},
+                      key=lambda value: (
+                          value != 0,
+                          -value
+                      )
+                  )
+
+                  if values == updated:
+                      print(f"Already patched: {file}: {name}")
+                      continue
+
+                  new_body = ", ".join(map(str, updated))
+
+                  replacements.append((
+                      opening + 1,
+                      closing,
+                      new_body
+                  ))
+
+                  modified.append(
+                      f"{file}: {name}: "
+                      f"{values} -> {updated}"
+                  )
+
+              # Apply replacements backwards to preserve offsets.
+              for start, end, replacement in reversed(replacements):
+                  content = (
+                      content[:start]
+                      + replacement
+                      + content[end:]
+                  )
+
+              if replacements:
+                  file.write_text(content, encoding="utf-8")
+
+          print("\nQuality lists found:")
+          for name in sorted(found):
+              print("  +", name)
+
+          print("\nModified declarations:")
+          for item in modified:
+              print("  +", item)
+
           missing = required - found
 
           if missing:
               sys.exit(
-                  "ERROR: Expected quality lists not found: "
+                  "\nERROR: Required quality declarations "
+                  "were not found: "
                   + ", ".join(sorted(missing))
-                  + ". Upstream source may have changed."
+                  + "\nCheck the checked-out upstream tag "
+                  "and Kotlin source structure."
               )
 
+          print(
+              "\nSUCCESS: All required quality lists "
+              "were found and processed."
+          )
           PY
+
+          echo ""
+          echo "Verifying patched declarations:"
+          grep -RnE 'QualityChoices|ListQualities' app/src
 
       - name: Verify all quality lists
         shell: bash
