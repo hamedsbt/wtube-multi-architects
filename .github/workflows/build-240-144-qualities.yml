@@ -1,5 +1,5 @@
 
-name: Build WTube with 240 and 144 Qualities
+name: Build WTube With 240 and 144 Qualities
 
 on:
   workflow_dispatch:
@@ -22,8 +22,11 @@ env:
   PATCH_BRANCH: with-240-and-144-qualities
   GRADLE_TASK: :app:assembleRelease
 
-
 jobs:
+
+  # ==================================================
+  # 1. Find the latest upstream release
+  # ==================================================
 
   latest-release:
     name: Check upstream WTube release
@@ -35,6 +38,7 @@ jobs:
       release_tag: ${{ steps.release.outputs.release_tag }}
       title: ${{ steps.release.outputs.title }}
       should_build: ${{ steps.release.outputs.should_build }}
+      draft_exists: ${{ steps.release.outputs.draft_exists }}
 
     steps:
 
@@ -42,35 +46,43 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          gh api repos/$UPSTREAM_REPO/releases/latest \
+          gh api "repos/$UPSTREAM_REPO/releases/latest" \
             > upstream-release.json
 
-          TAG=$(jq -r '.tag_name' upstream-release.json)
+          TAG=$(jq -r '.tag_name // empty' upstream-release.json)
           TITLE=$(jq -r '.name // .tag_name' upstream-release.json)
+          VERSION="${TAG#v}"
 
-          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+          if [ -z "$TAG" ]; then
             echo "::error::Could not retrieve upstream release!"
             exit 1
           fi
 
-          VERSION="${TAG#v}"
           RELEASE_TAG="${TAG}-added-240-144-qualities"
 
-          echo "Upstream tag: $TAG"
-          echo "Patched release tag: $RELEASE_TAG"
+          echo "Upstream release: $TAG"
+          echo "Version: $VERSION"
+          echo "Patched release: $RELEASE_TAG"
 
           SHOULD_BUILD=true
+          DRAFT_EXISTS=false
 
           if gh api \
             "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
             > current-release.json 2>/dev/null; then
 
-            if [ "$(jq -r '.draft' current-release.json)" = "false" ]; then
+            DRAFT=$(jq -r '.draft' current-release.json)
+
+            if [ "$DRAFT" = "false" ]; then
               echo "Patched release already published."
               SHOULD_BUILD=false
+            else
+              echo "Existing draft will be updated."
+              DRAFT_EXISTS=true
             fi
           fi
 
@@ -79,16 +91,17 @@ jobs:
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
           echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "draft_exists=$DRAFT_EXISTS" >> "$GITHUB_OUTPUT"
 
-      - name: Save upstream release notes
+      - name: Save upstream release description
         if: steps.release.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
 
-          gh api repos/$UPSTREAM_REPO/releases/latest \
+          gh api "repos/$UPSTREAM_REPO/releases/latest" \
             --jq '.body // ""' > release-notes.md
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
 
       - name: Upload release metadata
         if: steps.release.outputs.should_build == 'true'
@@ -100,40 +113,29 @@ jobs:
           retention-days: 7
 
 
-  # --------------------------------------------------
-  # Patch and update the dedicated source branch.
-  # --------------------------------------------------
+  # ==================================================
+  # 2. Patch upstream source and update dedicated branch
+  # ==================================================
 
   update-branch:
-    name: Update 240p and 144p source branch
+    name: Patch and update source branch
     needs: latest-release
 
     if: needs.latest-release.outputs.should_build == 'true'
 
     runs-on: ubuntu-latest
 
-    permissions:
-      contents: read
+    outputs:
+      commit_sha: ${{ steps.push.outputs.commit_sha }}
 
     steps:
 
-      - name: Checkout destination repository
+      - name: Checkout upstream release
         uses: actions/checkout@v4
         with:
-          token: ${{ secrets.RELEASE_TOKEN }}
-          fetch-depth: 0
-
-      - name: Fetch upstream release
-        run: |
-          set -euo pipefail
-
-          git remote add upstream \
-            https://github.com/${UPSTREAM_REPO}.git
-
-          git fetch --no-tags upstream \
-            "refs/tags/${{ needs.latest-release.outputs.tag }}"
-
-          git checkout -B "$PATCH_BRANCH" FETCH_HEAD
+          repository: WahhaWood/wtube
+          ref: ${{ needs.latest-release.outputs.tag }}
+          fetch-depth: 1
 
       - name: Patch all Kotlin quality lists
         shell: bash
@@ -146,153 +148,224 @@ jobs:
           from pathlib import Path
 
           root = Path("app/src/main")
-          patched = []
-          skipped = []
 
           if not root.is_dir():
-              sys.exit("ERROR: app/src/main not found!")
+              sys.exit("ERROR: app/src/main does not exist!")
 
-          # Find quality-related listOf declarations in all
-          # Kotlin source files, including multiline declarations.
+          # Match Kotlin listOf declarations whose variable names
+          # contain "quality", including private and multiline lists.
           pattern = re.compile(
-              r'\b(?:val|var)\s+'
-              r'([A-Za-z_]\w*[Qq]ualit\w*)\s*=\s*listOf\s*\(',
-              re.IGNORECASE
+              r'(?P<prefix>\b(?:val|var)\s+'
+              r'(?P<name>[A-Za-z_]\w*quality\w*)\s*=\s*listOf\s*\()'
+              r'(?P<body>[^()]*)'
+              r'\)',
+              re.IGNORECASE | re.DOTALL
           )
+
+          patched = []
+          found = set()
+
+          def patch_list(match):
+              name = match.group("name")
+              body = match.group("body")
+
+              # Do not modify expressions, variables or non-integer lists.
+              if not re.fullmatch(r'[\s,\d]+', body):
+                  return match.group(0)
+
+              values = [
+                  int(value)
+                  for value in re.findall(r'\d+', body)
+              ]
+
+              if not set(values).intersection(
+                  {360, 480, 720, 1080, 1440, 2160}
+              ):
+                  return match.group(0)
+
+              found.add(name.lower())
+
+              original = values.copy()
+
+              # Add the required resolutions.
+              values = sorted(
+                  set(values) | {144, 240},
+                  key=lambda value: (value != 0, value)
+              )
+
+              if values == original:
+                  return match.group(0)
+
+              patched.append(
+                  f"{name}: {original} -> {values}"
+              )
+
+              return (
+                  match.group("prefix")
+                  + ", ".join(map(str, values))
+                  + ")"
+              )
 
           for file in sorted(root.rglob("*.kt")):
               content = file.read_text()
-              matches = list(pattern.finditer(content))
 
-              for match in reversed(matches):
-                  name = match.group(1)
-                  start = match.end()
+              updated = pattern.sub(patch_list, content)
 
-                  depth = 1
-                  pos = start
-
-                  while pos < len(content) and depth:
-                      if content[pos] == '(':
-                          depth += 1
-                      elif content[pos] == ')':
-                          depth -= 1
-                      pos += 1
-
-                  if depth:
-                      sys.exit(f"ERROR: Unclosed listOf in {file}")
-
-                  close = pos - 1
-                  values = content[start:close]
-
-                  # Only patch lists that already contain
-                  # recognized video quality values.
-                  numbers = {
-                      int(x) for x in re.findall(
-                          r'(?<![\w.])\d+(?![\w.])', values
-                      )
-                  }
-
-                  if not numbers.intersection(
-                      {360, 480, 720, 1080, 1440, 2160}
-                  ):
-                      skipped.append(f"{file}: {name}")
-                      continue
-
-                  missing = [
-                      q for q in (240, 144)
-                      if q not in numbers
-                  ]
-
-                  if not missing:
-                      continue
-
-                  # Preserve existing list formatting.
-                  insertion = ", ".join(map(str, missing))
-
-                  before = content[start:close].rstrip()
-
-                  if before and not before.endswith(","):
-                      insertion = ", " + insertion
-                  elif before:
-                      insertion = " " + insertion
-
-                  content = (
-                      content[:close] +
-                      insertion +
-                      content[close:]
-                  )
-
-                  patched.append(f"{file}: {name}")
-
-              file.write_text(content)
+              if updated != content:
+                  file.write_text(updated)
 
           print("\nPatched quality lists:")
 
           for item in patched:
               print("  +", item)
 
-          print(f"\nTotal patched lists: {len(patched)}")
+          print(f"\nTotal modified lists: {len(patched)}")
 
-          if not patched:
+          # Ensure the two known critical lists exist.
+          required = {
+              "qualitychoices",
+              "listqualities"
+          }
+
+          missing = required - found
+
+          if missing:
               sys.exit(
-                  "ERROR: No quality lists needed patching. "
-                  "Review the upstream source structure."
+                  "ERROR: Expected quality lists not found: "
+                  + ", ".join(sorted(missing))
+                  + ". Upstream source may have changed."
               )
 
           PY
 
-      - name: Verify quality changes
+      - name: Verify all quality lists
+        shell: bash
         run: |
           set -euo pipefail
 
-          echo "Checking all quality-related declarations..."
+          python3 <<'PY'
+          import re
+          import sys
+          from pathlib import Path
 
-          grep -Rn -i -A 5 \
-            -E '(val|var) [A-Za-z_]*quality[A-Za-z_]*[[:space:]]*=[[:space:]]*listOf' \
-            app/src/main --include='*.kt' || true
+          root = Path("app/src/main")
 
-          for FILE in \
-            app/src/main/kotlin/dev/wahha/wtube/data/Settings.kt \
+          pattern = re.compile(
+              r'\b(?:val|var)\s+'
+              r'(?P<name>[A-Za-z_]\w*quality\w*)\s*'
+              r'=\s*listOf\s*\((?P<body>[^()]*)\)',
+              re.IGNORECASE | re.DOTALL
+          )
+
+          checked = 0
+
+          for file in sorted(root.rglob("*.kt")):
+              content = file.read_text()
+
+              for match in pattern.finditer(content):
+                  name = match.group("name")
+                  body = match.group("body")
+
+                  if not re.fullmatch(r'[\s,\d]+', body):
+                      continue
+
+                  values = [
+                      int(x) for x in re.findall(r'\d+', body)
+                  ]
+
+                  if not set(values).intersection(
+                      {360, 480, 720, 1080, 1440, 2160}
+                  ):
+                      continue
+
+                  checked += 1
+
+                  if 144 not in values or 240 not in values:
+                      sys.exit(
+                          f"ERROR: {file}: {name} lacks 144 or 240"
+                      )
+
+                  expected = sorted(
+                      set(values),
+                      key=lambda x: (x != 0, x)
+                  )
+
+                  if values != expected:
+                      sys.exit(
+                          f"ERROR: {file}: {name} is not ascending: {values}"
+                      )
+
+                  print(f"PASS: {file}: {name} = {values}")
+
+          if checked < 2:
+              sys.exit(
+                  f"ERROR: Only {checked} quality lists verified!"
+              )
+
+          print(f"\nSuccessfully verified {checked} quality lists.")
+
+          PY
+
+      - name: Show patched source
+        run: |
+          set -euo pipefail
+
+          echo "QualityChoices:"
+          grep -n -A 2 'QualityChoices' \
+            app/src/main/kotlin/dev/wahha/wtube/data/Settings.kt
+
+          echo
+          echo "ListQualities:"
+          grep -n -A 2 'ListQualities' \
             app/src/main/kotlin/dev/wahha/wtube/ui/downloads/DownloadSheet.kt
-          do
-            if [ -f "$FILE" ]; then
-              echo "Checking $FILE"
 
-              grep -n -A 3 -i 'listOf' "$FILE" || true
-            fi
-          done
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Commit and push patched branch
+        id: push
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
 
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
           git add app/src/main
 
           if git diff --cached --quiet; then
-            echo "No source changes to commit."
+            echo "No source changes required."
           else
             git commit -m \
-              "Add 240p and 144p video quality options"
-
-            git push origin \
-              "HEAD:refs/heads/$PATCH_BRANCH" \
-              --force
+              "Add 144p and 240p quality options"
           fi
 
+          COMMIT_SHA=$(git rev-parse HEAD)
 
-  # --------------------------------------------------
-  # Build all architectures from the patched source.
-  # --------------------------------------------------
+          git remote add destination \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          git push destination \
+            "HEAD:refs/heads/$PATCH_BRANCH" \
+            --force
+
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+
+          echo "Updated branch: $PATCH_BRANCH"
+          echo "Commit: $COMMIT_SHA"
+
+
+  # ==================================================
+  # 3. Build ARMv7, ARM64 and x86_64 APKs
+  # ==================================================
 
   build:
     name: Build ${{ matrix.name }}
-    needs: latest-release
+
+    needs:
+      - latest-release
+      - update-branch
 
     if: needs.latest-release.outputs.should_build == 'true'
 
@@ -302,6 +375,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+
           - name: ARMv7
             abi: armeabi-v7a
             suffix: arm7
@@ -320,11 +394,10 @@ jobs:
 
     steps:
 
-      - name: Checkout upstream release
+      - name: Checkout patched branch commit
         uses: actions/checkout@v4
         with:
-          repository: WahhaWood/wtube
-          ref: ${{ needs.latest-release.outputs.tag }}
+          ref: ${{ needs.update-branch.outputs.commit_sha }}
           fetch-depth: 1
 
       - name: Set up JDK 21
@@ -356,122 +429,64 @@ jobs:
             ln -s android-37.0 "$SDK_ROOT/platforms/android-37"
           fi
 
+          echo "Installed Android platforms:"
+          ls -la "$SDK_ROOT/platforms/"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Grant Gradle permissions
         run: chmod +x ./gradlew
 
-      - name: Prepare signing keystore
+      - name: Prepare Android signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
 
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "::error::Missing keystore secret!"
+            echo "::error::ANDROID_KEYSTORE_BASE64 is missing!"
             exit 1
           fi
 
+          KEYSTORE="$RUNNER_TEMP/wtube-release.jks"
+
           printf '%s' "$ANDROID_KEYSTORE_BASE64" \
-            | base64 --decode > "$RUNNER_TEMP/wtube-release.jks"
+            | base64 --decode > "$KEYSTORE"
 
-          chmod 600 "$RUNNER_TEMP/wtube-release.jks"
+          chmod 600 "$KEYSTORE"
 
-          test -s "$RUNNER_TEMP/wtube-release.jks"
+          if [ ! -s "$KEYSTORE" ]; then
+            echo "::error::Keystore is empty!"
+            exit 1
+          fi
 
-      - name: Patch quality lists and ABI/signing configuration
+          echo "Signing keystore prepared."
+
+      - name: Patch release ABI and signing configuration
+        env:
+          TARGET_ABI: ${{ matrix.abi }}
+        shell: bash
         run: |
           set -euo pipefail
 
           python3 <<'PY'
           import os
-          import re
           import sys
           from pathlib import Path
 
-          root = Path("app/src/main")
-          pattern = re.compile(
-              r'\b(?:val|var)\s+'
-              r'([A-Za-z_]\w*[Qq]ualit\w*)\s*=\s*listOf\s*\(',
-              re.IGNORECASE
-          )
+          gradle_file = Path("app/build.gradle.kts")
+          abi = os.environ["TARGET_ABI"]
 
-          patched = 0
+          if not gradle_file.is_file():
+              sys.exit("ERROR: app/build.gradle.kts not found!")
 
-          for file in sorted(root.rglob("*.kt")):
-              content = file.read_text()
-
-              for match in reversed(list(pattern.finditer(content))):
-                  start = match.end()
-                  depth = 1
-                  pos = start
-
-                  while pos < len(content) and depth:
-                      if content[pos] == '(':
-                          depth += 1
-                      elif content[pos] == ')':
-                          depth -= 1
-                      pos += 1
-
-                  if depth:
-                      sys.exit(f"Unclosed listOf: {file}")
-
-                  close = pos - 1
-                  values = content[start:close].rstrip()
-
-                  numbers = {
-                      int(x) for x in re.findall(
-                          r'(?<![\w.])\d+(?![\w.])', values
-                      )
-                  }
-
-                  if not numbers.intersection(
-                      {360, 480, 720, 1080, 1440, 2160}
-                  ):
-                      continue
-
-                  missing = [
-                      q for q in (240, 144)
-                      if q not in numbers
-                  ]
-
-                  if not missing:
-                      continue
-
-                  insertion = ", ".join(map(str, missing))
-
-                  if values and not values.endswith(","):
-                      insertion = ", " + insertion
-                  elif values:
-                      insertion = " " + insertion
-
-                  content = (
-                      content[:close] + insertion + content[close:]
-                  )
-
-                  patched += 1
-
-              file.write_text(content)
-
-          if patched == 0:
-              print("All quality lists already contain 240 and 144.")
-
-          print(f"Quality lists updated: {patched}")
-          PY
-
-          python3 <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-
-          file = Path("app/build.gradle.kts")
-          content = file.read_text()
+          content = gradle_file.read_text()
 
           replacements = [
               (
                   'ndk { abiFilters += "arm64-v8a" }',
-                  f'ndk {{ abiFilters.clear(); abiFilters += "{os.environ["TARGET_ABI"]}" }}'
+                  f'ndk {{ abiFilters.clear(); abiFilters += "{abi}" }}'
               ),
               (
                   'keyAlias = "wtube"',
@@ -488,29 +503,40 @@ jobs:
 
               if count != 1:
                   sys.exit(
-                      f"Expected exactly one occurrence of {old!r}; "
-                      f"found {count}"
+                      f"ERROR: Expected exactly one occurrence of:\n{old}\n"
+                      f"Found {count}. Upstream Gradle configuration changed."
                   )
 
               content = content.replace(old, new, 1)
 
-          file.write_text(content)
-          print("ABI and signing configuration patched.")
+          gradle_file.write_text(content)
+
+          print(f"Release ABI configured: {abi}")
+          print("Release signing configuration patched.")
+
           PY
+
+          grep -n 'abiFilters' app/build.gradle.kts
 
       - name: Build and sign ${{ matrix.name }} APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          test -n "$ANDROID_KEYSTORE_PASSWORD"
-          test -n "$ANDROID_KEY_ALIAS"
-          test -n "$ANDROID_KEY_PASSWORD"
+          if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || \
+             [ -z "$ANDROID_KEY_ALIAS" ] || \
+             [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::One or more signing secrets are missing!"
+            exit 1
+          fi
 
-          ./gradlew clean :app:assembleRelease \
+          echo "Building ABI: $TARGET_ABI"
+
+          ./gradlew clean "$GRADLE_TASK" \
             -Pwtube.keystore="$RUNNER_TEMP/wtube-release.jks" \
             -Pwtube.keystore.password="$ANDROID_KEYSTORE_PASSWORD" \
             -Pwtube.keystore.alias="$ANDROID_KEY_ALIAS" \
@@ -519,6 +545,7 @@ jobs:
             --stacktrace
 
       - name: Find and rename signed APK
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -526,7 +553,9 @@ jobs:
 
           mapfile -t APKS < <(
             find app/build/outputs/apk \
-              -type f -name '*.apk' 2>/dev/null || true
+              -type f \
+              -name '*.apk' \
+              2>/dev/null || true
           )
 
           if [ "${#APKS[@]}" -ne 1 ]; then
@@ -544,16 +573,25 @@ jobs:
           echo "Created: $OUTPUT"
           ls -lh dist/
 
-      - name: Verify architecture and signature
+      - name: Verify APK architecture and signature
+        shell: bash
         run: |
           set -euo pipefail
 
           APK=$(find dist -maxdepth 1 -name '*.apk' -print -quit)
 
+          if [ -z "$APK" ]; then
+            echo "::error::APK not found!"
+            exit 1
+          fi
+
+          echo "Checking: $APK"
+          echo "Expected ABI: $TARGET_ABI"
+
           unzip -Z1 "$APK" > apk-contents.txt
 
           if ! grep -q "^lib/${TARGET_ABI}/" apk-contents.txt; then
-            echo "::error::Missing native libraries: $TARGET_ABI"
+            echo "::error::Missing native libraries for $TARGET_ABI"
             grep '^lib/' apk-contents.txt || true
             exit 1
           fi
@@ -561,25 +599,31 @@ jobs:
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
             -type f -name apksigner | sort -V | tail -n 1)
 
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found!"
+            exit 1
+          fi
+
           "$APKSIGNER" verify --verbose "$APK"
 
-          echo "APK verification successful."
+          echo "APK architecture and signature verified."
 
       - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: APK-${{ matrix.name }}-${{ needs.latest-release.outputs.tag }}
+          name: APK-${{ matrix.suffix }}-${{ needs.latest-release.outputs.tag }}
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 7
 
 
-  # --------------------------------------------------
-  # Publish a separate release for the patched branch.
-  # --------------------------------------------------
+  # ==================================================
+  # 4. Publish separate branch-specific release
+  # ==================================================
 
   publish:
     name: Publish 240p and 144p release
+
     needs:
       - latest-release
       - update-branch
@@ -596,15 +640,16 @@ jobs:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
       TAG: ${{ needs.latest-release.outputs.release_tag }}
       VERSION: ${{ needs.latest-release.outputs.version }}
+      RELEASE_TITLE: ${{ needs.latest-release.outputs.title }}
       PATCH_BRANCH: with-240-and-144-qualities
 
     steps:
 
-      - name: Checkout destination repository
+      - name: Checkout patched branch
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.update-branch.outputs.commit_sha }}
           token: ${{ secrets.RELEASE_TOKEN }}
-          ref: with-240-and-144-qualities
           fetch-depth: 0
 
       - name: Download signed APKs
@@ -621,8 +666,14 @@ jobs:
           path: release-metadata
 
       - name: Verify release assets
+        shell: bash
         run: |
           set -euo pipefail
+
+          echo "Release tag: $TAG"
+          echo "Patched branch: $PATCH_BRANCH"
+
+          ls -lh dist/
 
           COUNT=$(find dist -maxdepth 1 -name '*.apk' | wc -l)
 
@@ -631,22 +682,38 @@ jobs:
             exit 1
           fi
 
-          ls -lh dist/
+          for SUFFIX in arm7 arm64 x86_64; do
+            if ! find dist -maxdepth 1 \
+              -name "*_${SUFFIX}_signed.apk" | grep -q .; then
+              echo "::error::Missing APK for $SUFFIX"
+              exit 1
+            fi
+          done
 
-      - name: Create branch-specific release tag
+          test -f release-metadata/release-notes.md
+
+      - name: Create and push patched release tag
+        shell: bash
         run: |
           set -euo pipefail
 
-          git fetch origin "$PATCH_BRANCH"
+          COMMIT_SHA="${{ needs.update-branch.outputs.commit_sha }}"
 
-          git checkout "$PATCH_BRANCH"
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git tag -f "$TAG" HEAD
+          git tag -f "$TAG" "$COMMIT_SHA"
 
-          git push origin "refs/tags/$TAG" \
+          git push origin \
+            "refs/tags/$TAG:refs/tags/$TAG" \
             --force
 
-      - name: Publish patched release
+          echo "Created patched tag: $TAG"
+          echo "Commit: $COMMIT_SHA"
+
+      - name: Create or update patched GitHub release
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -659,33 +726,79 @@ jobs:
             > current-release.json 2>/dev/null; then
 
             DRAFT=$(jq -r '.draft' current-release.json)
+            RELEASE_ID=$(jq -r '.id' current-release.json)
 
             if [ "$DRAFT" = "false" ]; then
-              echo "::error::This patched release is already published!"
+              echo "::error::Release is already published!"
               exit 1
             fi
+
+            echo "Updating existing draft release."
 
             gh release upload "$TAG" dist/*.apk \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
 
-            gh release edit "$TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$RELEASE_NAME" \
-              --notes-file "$NOTES" \
-              --draft=false
+            jq -n \
+              --arg name "$RELEASE_NAME" \
+              --arg body "$(cat "$NOTES")" \
+              '{
+                name: $name,
+                body: $body,
+                draft: false,
+                make_latest: "false"
+              }' > release-payload.json
+
+            gh api \
+              --method PATCH \
+              "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              --input release-payload.json
 
           else
 
-            gh release create "$TAG" dist/*.apk \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$RELEASE_NAME" \
-              --notes-file "$NOTES" \
-              --verify-tag \
-              --latest=false
+            echo "Creating new patched release."
+
+            jq -n \
+              --arg tag "$TAG" \
+              --arg branch "$PATCH_BRANCH" \
+              --arg name "$RELEASE_NAME" \
+              --arg body "$(cat "$NOTES")" \
+              '{
+                tag_name: $tag,
+                target_commitish: $branch,
+                name: $name,
+                body: $body,
+                draft: false,
+                prerelease: false,
+                make_latest: "false"
+              }' > release-payload.json
+
+            gh api \
+              --method POST \
+              "repos/${GITHUB_REPOSITORY}/releases" \
+              --input release-payload.json
+
+            gh release upload "$TAG" dist/*.apk \
+              --repo "$GITHUB_REPOSITORY"
+
           fi
 
-          echo "Published patched WTube release!"
+          echo "Patched release publication completed!"
+
+          echo "Release:"
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: Show published APKs
+        run: |
+          echo "================================"
+          echo "WTube patched release published"
+          echo "================================"
+
+          echo "Version: $VERSION"
           echo "Branch: $PATCH_BRANCH"
           echo "Tag: $TAG"
-          echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+          echo
+          echo "APK files:"
+
+          ls -lh dist/
